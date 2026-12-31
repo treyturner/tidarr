@@ -1,61 +1,68 @@
 name: Publish Docker image
 
 on:
-  # release:
-  #   types: [published, edited]
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  queue: max
 
 jobs:
-  push_to_registry:
-    name: Push Docker image to Docker Hub
+  build-push:
+    name: Qualify the production image
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    env:
-      DOCKER_PLATFORMS: linux/amd64,linux/arm64
+    outputs:
+      shipment: ${{ steps.build.outputs.shipment-id }}
+      checksum: ${{ steps.build.outputs.receipt-sha256 }}
+      attempt: ${{ steps.producer.outputs.attempt }}
     steps:
-      - name: Check out the repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3  # v4.1.0
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee  # v4.2.0
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.github_token }}
-
-      - name: Log in to Forgejo
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee  # v4.2.0
-        with:
-          registry: forgejo.treyturner.info
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.FORGEJO_REGISTRY_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5  # v4.1.0
-
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9  # v6.1.0
+          persist-credentials: false
+      - id: producer
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9
         with:
           images: treyturner/tidarr
-
-      - name: Build and push docker image
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf  # v7.2.0
+      - id: build
+        uses: treyturner/gha/actions/container-build-test@c9b06fdab0e1b2c173f2507c011604464d8a6ad6
         with:
-          context: .
-          file: ./docker/Dockerfile
+          image: tidarr:ci
+          cache-scope: tidarr
+          platforms: linux/amd64,linux/arm64
+          dockerfile: docker/Dockerfile
           target: production
-          platforms: ${{ env.DOCKER_PLATFORMS }}
-          push: true
-          build-args: VERSION=${{ github.ref_name }}
-          tags: |
-            ghcr.io/treyturner/tidarr:dev
-            forgejo.treyturner.info/treyturner/tidarr:dev
+          fresh: 'true'
+          build-args: VERSION=main
           labels: ${{ steps.meta.outputs.labels }}
+          expected-version: ${{ steps.meta.outputs.version }}
+          test-path: .github/smoke.sh
+          shipment: ${{ github.event_name == 'push' }}
+
+  push_to_registry:
+    name: Publish tested dev index
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-push
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: treyturner/gha/actions/container-publish@c9b06fdab0e1b2c173f2507c011604464d8a6ad6
+        with:
+          mode: dev-only
+          cache-scope: tidarr
+          expected-version: main
+          test-path: .github/smoke.sh
+          producer-attempt: ${{ needs.build-push.outputs.attempt }}
+          shipment-id: ${{ needs.build-push.outputs.shipment }}
+          receipt-sha256: ${{ needs.build-push.outputs.checksum }}
+          forgejo-token: ${{ secrets.FORGEJO_REGISTRY_TOKEN }}
